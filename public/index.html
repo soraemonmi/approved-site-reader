@@ -19,6 +19,17 @@
     button:disabled { opacity:.55; cursor:wait; }
     .note,.status { margin:12px 4px; color:var(--muted); font-size:13px; }
     .status.error { color:#ffaaa8; }
+    .social { display:none; margin-top:18px; padding:18px; border:1px solid var(--line); border-radius:16px; background:var(--panel); }
+    .social-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:12px; }
+    .social h2 { margin:0; font-size:20px; }
+    .social-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:16px; }
+    .social-actions a,.back-button { display:inline-flex; align-items:center; justify-content:center; min-height:42px; padding:8px 14px; border-radius:10px; background:#29364a; color:var(--text); text-decoration:none; border:1px solid #3c4b62; font-weight:650; }
+    .back-button { cursor:pointer; }
+    .social-note { color:var(--muted); font-size:13px; margin:10px 0 0; }
+    .embed-stage { display:flex; justify-content:center; align-items:flex-start; min-height:80px; overflow:hidden; }
+    .embed-stage iframe { max-width:100%; border:0; border-radius:12px; }
+    .tiktok-player { width:min(100%,400px); height:min(72vh,720px); min-height:480px; }
+    .embed-stage blockquote { margin:0 auto !important; }
     article { display:none; margin-top:18px; padding:clamp(18px,4vw,38px); background:#f8f8f6; color:#252a32; border-radius:16px; box-shadow:0 8px 30px #0003; overflow-wrap:anywhere; }
     article h2 { margin:0 0 8px; font-size:clamp(24px,4vw,34px); line-height:1.3; }
     .meta { color:#667080; font-size:13px; margin-bottom:20px; }
@@ -30,21 +41,40 @@
     .content table { display:block; overflow:auto; border-collapse:collapse; }
     .content th,.content td { border:1px solid #cbd1d9; padding:6px 9px; }
     .source { display:inline-block; margin-top:24px; color:#185da8; font-size:13px; }
-    @media(max-width:560px) { .search { flex-direction:column; } button { min-height:44px; } article { border-radius:12px; } }
+    @media(max-width:560px) {
+      .search { flex-direction:column; }
+      button { min-height:44px; }
+      article,.social { border-radius:12px; }
+      .social-head { align-items:flex-start; }
+      .tiktok-player { min-height:400px; height:68vh; }
+    }
   </style>
 </head>
 <body>
   <header>
     <h1>Web Reader</h1>
-    <p>許可されたサイトの記事を読みやすく表示します</p>
+    <p>記事の読み込みと、TikTok・Xの公開コンテンツ表示に対応</p>
   </header>
   <main>
     <form id="form" class="search">
-      <input id="url" type="url" inputmode="url" placeholder="https://developer.mozilla.org/ja/…" autocomplete="url" required>
-      <button id="submit" type="submit">読む</button>
+      <input id="url" type="url" inputmode="url" placeholder="記事・TikTok・XのURLを入力" autocomplete="url" required>
+      <button id="submit" type="submit">開く</button>
     </form>
-    <p class="note">登録されたドメインのHTTPSページのみ対応。記事本文を抽出して表示します。</p>
+    <p class="note">記事は本文を抽出して表示します。TikTok動画・公開プロフィール、Xの公開ポスト・プロフィールは公式埋め込みで表示します。</p>
     <p id="status" class="status" role="status" aria-live="polite"></p>
+
+    <section id="social" class="social" aria-live="polite">
+      <div class="social-head">
+        <h2 id="social-title">ソーシャルコンテンツ</h2>
+        <button id="social-back" class="back-button" type="button">閉じる</button>
+      </div>
+      <div id="embed-stage" class="embed-stage"></div>
+      <p id="social-note" class="social-note"></p>
+      <div class="social-actions">
+        <a id="social-open" href="#" target="_blank" rel="noopener noreferrer">公式サイトで開く</a>
+      </div>
+    </section>
+
     <article id="article">
       <h2 id="title"></h2>
       <div id="meta" class="meta"></div>
@@ -59,6 +89,178 @@
     const submitButton = document.getElementById('submit');
     const status = document.getElementById('status');
     const articleBox = document.getElementById('article');
+    const socialBox = document.getElementById('social');
+    const embedStage = document.getElementById('embed-stage');
+    const socialTitle = document.getElementById('social-title');
+    const socialNote = document.getElementById('social-note');
+    const socialOpen = document.getElementById('social-open');
+    let xScriptPromise;
+    let tiktokScriptPromise;
+
+    function parseSocialUrl(raw) {
+      let url;
+      try { url = new URL(raw); } catch { return null; }
+      const host = url.hostname.toLowerCase().replace(/^www\./, '');
+      const path = url.pathname;
+
+      if (host === 'x.com' || host === 'twitter.com' || host === 'mobile.twitter.com') {
+        const post = path.match(/^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)/i);
+        if (post) return { kind:'x-post', url:'https://x.com/' + post[1] + '/status/' + post[2], handle:post[1], id:post[2] };
+        const webPost = path.match(/^\/i\/web\/status\/(\d+)/i);
+        if (webPost) return { kind:'x-post', url:'https://x.com/i/web/status/' + webPost[1], id:webPost[1] };
+        const profile = path.match(/^\/([A-Za-z0-9_]{1,15})\/?$/);
+        if (profile && !['home','explore','search','notifications','messages','settings','compose','i'].includes(profile[1].toLowerCase())) {
+          return { kind:'x-profile', url:'https://x.com/' + profile[1], handle:profile[1] };
+        }
+        return { kind:'x-open', url:url.href };
+      }
+
+      if (host === 'tiktok.com' || host === 'vm.tiktok.com' || host === 'vt.tiktok.com') {
+        const video = path.match(/^\/@([^/]+)\/(?:video|photo)\/(\d+)/i);
+        if (video) return { kind:'tiktok-video', url:url.href, handle:video[1], id:video[2] };
+        const profile = path.match(/^\/@([^/]+)\/?$/);
+        if (profile) return { kind:'tiktok-profile', url:'https://www.tiktok.com/@' + profile[1], handle:profile[1] };
+        if (host !== 'tiktok.com' || /^\/t\//i.test(path)) return { kind:'tiktok-short', url:url.href };
+        return { kind:'tiktok-open', url:url.href };
+      }
+      return null;
+    }
+
+    function loadXWidgets() {
+      if (window.twttr && window.twttr.widgets) return Promise.resolve();
+      if (xScriptPromise) return xScriptPromise;
+      xScriptPromise = new Promise((resolve, reject) => {
+        const existing = document.querySelector('script[data-x-widgets]');
+        if (existing) {
+          existing.addEventListener('load', resolve, { once:true });
+          existing.addEventListener('error', reject, { once:true });
+          if (window.twttr && window.twttr.widgets) resolve();
+          return;
+        }
+        const script = document.createElement('script');
+        script.src = 'https://platform.x.com/widgets.js';
+        script.async = true;
+        script.charset = 'utf-8';
+        script.dataset.xWidgets = 'true';
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+      return xScriptPromise;
+    }
+
+    function loadTikTokEmbed() {
+      if (tiktokScriptPromise) return tiktokScriptPromise;
+      tiktokScriptPromise = new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = 'https://www.tiktok.com/embed.js';
+        script.async = true;
+        script.onload = resolve;
+        script.onerror = reject;
+        document.head.appendChild(script);
+      });
+      return tiktokScriptPromise;
+    }
+
+    function setSocialView(title, url, note) {
+      articleBox.style.display = 'none';
+      socialBox.style.display = 'block';
+      socialTitle.textContent = title;
+      socialOpen.href = url;
+      socialNote.textContent = note || '';
+      embedStage.replaceChildren();
+      status.textContent = '';
+      status.className = 'status';
+    }
+
+    async function showSocial(social) {
+      if (!social) return false;
+      const note = '公開設定・削除状況・各サービスの仕様により表示できない場合があります。埋め込みの再生・表示は各公式サービスが提供します。';
+      if (social.kind === 'x-post') {
+        setSocialView('X 公開ポスト', social.url, note);
+        const quote = document.createElement('blockquote');
+        quote.className = 'twitter-tweet';
+        const p = document.createElement('p');
+        p.textContent = 'Xの公式埋め込みを読み込んでいます…';
+        const a = document.createElement('a');
+        a.href = social.url;
+        a.textContent = 'Xでポストを見る';
+        quote.append(p, a);
+        embedStage.appendChild(quote);
+        try {
+          await loadXWidgets();
+          if (window.twttr && window.twttr.widgets) await window.twttr.widgets.load(embedStage);
+          socialNote.textContent = note;
+        } catch {
+          socialNote.textContent = 'Xの埋め込みを読み込めませんでした。公式サイトで開いてください。';
+        }
+        return true;
+      }
+      if (social.kind === 'x-profile') {
+        setSocialView('X 公開プロフィール', social.url, note);
+        const timeline = document.createElement('a');
+        timeline.className = 'twitter-timeline';
+        timeline.href = social.url;
+        timeline.textContent = '@' + social.handle + ' のポスト';
+        timeline.dataset.theme = 'dark';
+        embedStage.appendChild(timeline);
+        try {
+          await loadXWidgets();
+          if (window.twttr && window.twttr.widgets) await window.twttr.widgets.load(embedStage);
+          socialNote.textContent = '公開プロフィールのタイムラインを表示します。' + note;
+        } catch {
+          socialNote.textContent = 'Xのタイムラインを読み込めませんでした。公式サイトで開いてください。';
+        }
+        return true;
+      }
+      if (social.kind === 'tiktok-video') {
+        setSocialView('TikTok 動画', social.url, note);
+        const frame = document.createElement('iframe');
+        frame.className = 'tiktok-player';
+        frame.src = 'https://www.tiktok.com/player/v1/' + encodeURIComponent(social.id) + '?music_info=1&description=1';
+        frame.title = 'TikTok video player';
+        frame.allow = 'fullscreen; autoplay; encrypted-media; picture-in-picture; web-share';
+        frame.allowFullscreen = true;
+        frame.loading = 'lazy';
+        embedStage.appendChild(frame);
+        return true;
+      }
+      if (social.kind === 'tiktok-profile') {
+        setSocialView('TikTok 公開プロフィール', social.url, note);
+        const quote = document.createElement('blockquote');
+        quote.className = 'tiktok-embed';
+        quote.setAttribute('cite', social.url);
+        quote.setAttribute('data-unique-id', social.handle);
+        quote.setAttribute('data-embed-type', 'creator');
+        quote.style.maxWidth = '780px';
+        quote.style.minWidth = '288px';
+        const section = document.createElement('section');
+        const link = document.createElement('a');
+        link.href = social.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = '@' + social.handle;
+        section.appendChild(link);
+        quote.appendChild(section);
+        embedStage.appendChild(quote);
+        try {
+          await loadTikTokEmbed();
+          socialNote.textContent = note;
+        } catch {
+          socialNote.textContent = 'TikTokの埋め込みを読み込めませんでした。公式サイトで開いてください。';
+        }
+        return true;
+      }
+      setSocialView(social.kind.startsWith('x-') ? 'Xを開く' : 'TikTokを開く', social.url,
+        'このURLは埋め込み形式を自動判定できません。公式サイトで開いてください。' + note);
+      return true;
+    }
+
+    document.getElementById('social-back').addEventListener('click', () => {
+      socialBox.style.display = 'none';
+      embedStage.replaceChildren();
+      status.textContent = 'URLを入力してください。';
+    });
 
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -66,9 +268,16 @@
       if (!target) return;
       submitButton.disabled = true;
       status.className = 'status';
-      status.textContent = 'ページを読み込んでいます…';
+      status.textContent = 'ページを確認しています…';
       articleBox.style.display = 'none';
+      socialBox.style.display = 'none';
       try {
+        const social = parseSocialUrl(target);
+        if (social) {
+          await showSocial(social);
+          return;
+        }
+        status.textContent = '記事を読み込んでいます…';
         const response = await fetch('/api/read?url=' + encodeURIComponent(target));
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || '読み込みに失敗しました。');
@@ -77,7 +286,6 @@
         const excerpt = document.getElementById('excerpt');
         excerpt.textContent = data.excerpt || '';
         excerpt.hidden = !data.excerpt;
-        // The server sanitizes this HTML and only returns a small allowlist of tags.
         document.getElementById('content').innerHTML = data.content;
         const source = document.getElementById('source');
         source.href = data.sourceUrl;
