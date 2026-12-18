@@ -130,7 +130,7 @@ async function validateTarget(rawUrl) {
 async function fetchHtml(startUrl) {
   let currentUrl = startUrl;
   for (let redirectCount = 0; redirectCount <= 4; redirectCount += 1) {
-    currentUrl = await validateTarget(currentUrl.href);
+    currentUrl = await validateTarget(typeof currentUrl === 'string' ? currentUrl : currentUrl.href);
     const response = await fetch(currentUrl.href, {
       method: 'GET',
       redirect: 'manual',
